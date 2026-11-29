@@ -66,15 +66,45 @@ def _json_request(
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"TikTok API HTTP {e.code}: {detail}") from e
+        raise RuntimeError(_friendly_tiktok_http_error(e.code, detail)) from e
     parsed = json.loads(raw)
     err = (parsed.get("error") or {}) if isinstance(parsed, dict) else {}
     code = err.get("code") or ""
     if code and code != "ok":
-        raise RuntimeError(
-            f"TikTok API error ({code}): {err.get('message') or raw[:300]}"
-        )
+        raise RuntimeError(_friendly_tiktok_error(code, err.get("message"), raw))
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _friendly_tiktok_http_error(status: int, detail: str) -> str:
+    try:
+        parsed = json.loads(detail)
+        err = (parsed.get("error") or {}) if isinstance(parsed, dict) else {}
+        code = str(err.get("code") or "")
+        message = err.get("message")
+        if code:
+            return _friendly_tiktok_error(code, message, detail)
+    except Exception:
+        pass
+    return f"TikTok API HTTP {status}: {detail}"
+
+
+def _friendly_tiktok_error(code: str, message: Any, raw: str) -> str:
+    msg = str(message or "").strip()
+    if code == "unaudited_client_can_only_post_to_private_accounts":
+        return (
+            "TikTok blocked the post because this app is still unaudited. "
+            "Posts must use private visibility (SELF_ONLY), and while in sandbox "
+            "your TikTok user must be added under the app's Target users. "
+            "Public posting needs TikTok Content Posting audit approval."
+        )
+    if code == "privacy_level_option_mismatch":
+        return (
+            "TikTok rejected the privacy setting. For unaudited apps, only "
+            "private (SELF_ONLY) posts are allowed."
+        )
+    if msg:
+        return f"TikTok API error ({code}): {msg}"
+    return f"TikTok API error ({code}): {raw[:300]}"
 
 
 def ensure_fresh_token(owner_id: str) -> dict[str, Any]:
@@ -135,14 +165,24 @@ def query_creator_info(access_token: str) -> dict[str, Any]:
     return data
 
 
+def _unaudited_client() -> bool:
+    """Unaudited TikTok apps may only Direct Post as SELF_ONLY."""
+    raw = (os.environ.get("TIKTOK_AUDIT_APPROVED") or "").strip().lower()
+    return raw not in ("1", "true", "yes", "on")
+
+
 def resolve_privacy(requested: str | None, creator: dict[str, Any]) -> str:
     options = creator.get("privacy_level_options") or []
     if not isinstance(options, list):
         options = []
+
+    # Until Content Posting passes TikTok audit, only SELF_ONLY is accepted.
+    if _unaudited_client():
+        return "SELF_ONLY"
+
     wanted = PRIVACY_MAP.get((requested or "private").strip(), "SELF_ONLY")
     if wanted in options:
         return wanted
-    # Unaudited / restricted accounts: fall back to private-safe option
     for fallback in ("SELF_ONLY", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR"):
         if fallback in options:
             return fallback
