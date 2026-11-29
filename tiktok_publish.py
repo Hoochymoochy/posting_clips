@@ -37,8 +37,11 @@ PRIVACY_MAP = {
     "SELF_ONLY": "SELF_ONLY",
 }
 
-# Prefer single-chunk when possible (TikTok allows up to ~64MB per chunk typically)
-MAX_CHUNK = 10 * 1024 * 1024
+# TikTok media transfer: whole-file upload up to 64MB; larger files use
+# fixed mid-chunks with floor(count) and an oversized final chunk (≤128MB).
+# Docs: total_chunk_count == floor(video_size / chunk_size) — NOT ceil.
+MIN_CHUNK = 5 * 1024 * 1024
+MAX_SINGLE = 64 * 1024 * 1024
 
 
 def _json_request(
@@ -149,12 +152,24 @@ def resolve_privacy(requested: str | None, creator: dict[str, Any]) -> str:
 
 
 def _chunk_plan(size: int) -> tuple[int, int]:
+    """Return (chunk_size, total_chunk_count) per TikTok FILE_UPLOAD rules.
+
+    total_chunk_count must equal floor(video_size / chunk_size).
+    When count is 1, chunk_size must equal video_size.
+    """
     if size <= 0:
         raise RuntimeError("Video file is empty")
-    if size <= MAX_CHUNK:
+    # Whole-file upload required under 5MB and preferred up to 64MB.
+    if size <= MAX_SINGLE:
         return size, 1
-    chunk = MAX_CHUNK
-    count = int(math.ceil(size / chunk))
+    # Split large files: pick a count, then round chunk_size DOWN so
+    # floor(size / chunk_size) still equals that count. Final PUT absorbs
+    # the remainder (may exceed chunk_size, up to 128MB).
+    count = int(math.ceil(size / MAX_SINGLE))
+    chunk = size // count
+    if chunk < MIN_CHUNK:
+        chunk = MIN_CHUNK
+        count = max(1, size // chunk)
     return chunk, count
 
 
@@ -198,13 +213,24 @@ def init_direct_post(
     }
 
 
-def upload_video_file(upload_url: str, path: Path, chunk_size: int) -> None:
+def upload_video_file(
+    upload_url: str,
+    path: Path,
+    chunk_size: int,
+    total_chunks: int,
+) -> None:
+    """Upload sequentially. Final chunk absorbs remainder (may exceed chunk_size)."""
     size = path.stat().st_size
     with path.open("rb") as f:
-        start = 0
-        while start < size:
-            end = min(start + chunk_size, size) - 1
+        for i in range(total_chunks):
+            start = i * chunk_size
+            if i == total_chunks - 1:
+                end = size - 1
+            else:
+                end = start + chunk_size - 1
             chunk = f.read(end - start + 1)
+            if len(chunk) != (end - start + 1):
+                raise RuntimeError("Unexpected short read while uploading to TikTok")
             req = urllib.request.Request(
                 upload_url,
                 data=chunk,
@@ -223,7 +249,6 @@ def upload_video_file(upload_url: str, path: Path, chunk_size: int) -> None:
                 raise RuntimeError(
                     f"TikTok upload HTTP {e.code}: {detail}"
                 ) from e
-            start = end + 1
 
 
 def fetch_publish_status(access_token: str, publish_id: str) -> dict[str, Any]:
@@ -270,7 +295,12 @@ def publish_video_file(
         disable_duet=disable_duet,
         disable_stitch=disable_stitch,
     )
-    upload_video_file(init["upload_url"], video_path, init["chunk_size"])
+    upload_video_file(
+        init["upload_url"],
+        video_path,
+        init["chunk_size"],
+        init["total_chunks"],
+    )
 
     status = {}
     try:
