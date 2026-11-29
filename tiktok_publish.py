@@ -92,10 +92,11 @@ def _friendly_tiktok_error(code: str, message: Any, raw: str) -> str:
     msg = str(message or "").strip()
     if code == "unaudited_client_can_only_post_to_private_accounts":
         return (
-            "TikTok blocked the post because this app is still unaudited. "
-            "Posts must use private visibility (SELF_ONLY), and while in sandbox "
-            "your TikTok user must be added under the app's Target users. "
-            "Public posting needs TikTok Content Posting audit approval."
+            "TikTok blocked the post: unaudited apps can only post to Private "
+            "accounts. On the TikTok app for @braindance_offical (or whichever "
+            "account is connected), turn on Settings → Privacy → Private account, "
+            "then retry. If the developer app is in Sandbox, also add that account "
+            "under Target users. Public posting needs Content Posting audit approval."
         )
     if code == "privacy_level_option_mismatch":
         return (
