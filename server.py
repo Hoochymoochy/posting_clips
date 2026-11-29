@@ -335,6 +335,164 @@ def api_tiktok_publish(
     }
 
 
+@app.post("/api/creator-connections/youtube/connect", tags=["Publishing"])
+def api_youtube_connect(
+    x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
+):
+    """Start Google OAuth for YouTube Data API upload (returns authorize_url)."""
+    from creator_credentials import public_connections
+    from youtube_oauth import app_configured, build_authorize_url
+
+    oid = _request_owner_id(None, x_braindance_owner_id)
+    if not oid:
+        raise HTTPException(status_code=401, detail="Sign in to connect YouTube.")
+    if not app_configured():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "YouTube OAuth is not configured on the server. "
+                "Set YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET, and YOUTUBE_REDIRECT_URI "
+                "(Google Cloud Web application client)."
+            ),
+        )
+    try:
+        url = build_authorize_url(oid)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    return {
+        "success": True,
+        "authorize_url": url,
+        "connections": public_connections(oid).get("connections"),
+    }
+
+
+@app.get("/api/creator-connections/youtube/callback", tags=["Publishing"])
+def api_youtube_callback(
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+    error_description: Optional[str] = None,
+):
+    """OAuth redirect URI — exchange code, store tokens, send creator back to Settings."""
+    from creator_credentials import save_youtube_tokens
+    from youtube_oauth import (
+        decode_state,
+        exchange_code,
+        fetch_channel_title,
+        settings_redirect,
+        token_expiry_iso,
+    )
+
+    def _redir(query: dict[str, str]) -> RedirectResponse:
+        try:
+            return RedirectResponse(settings_redirect(query), status_code=302)
+        except Exception as redir_err:
+            raise HTTPException(status_code=500, detail=str(redir_err)) from redir_err
+
+    if error:
+        return _redir(
+            {
+                "youtube": "error",
+                "message": error_description or error,
+            }
+        )
+    if not code or not state:
+        return _redir(
+            {"youtube": "error", "message": "Missing authorization code or state"}
+        )
+    try:
+        owner_id = decode_state(state)
+        token = exchange_code(code)
+        access_token = str(token.get("token") or "")
+        refresh_token = str(token.get("refresh_token") or "")
+        if not access_token or not refresh_token:
+            raise RuntimeError(
+                "YouTube token response missing access/refresh token. "
+                "Ensure the OAuth client prompts for consent (offline access)."
+            )
+        display_name = fetch_channel_title(access_token)
+        save_youtube_tokens(
+            owner_id,
+            access_token=access_token,
+            refresh_token=refresh_token,
+            token_uri=str(token.get("token_uri") or "") or None,
+            client_id=str(token.get("client_id") or "") or None,
+            client_secret=str(token.get("client_secret") or "") or None,
+            scopes=token.get("scopes"),
+            expires_at=token_expiry_iso(expiry=token.get("expiry")),
+            display_name=display_name,
+        )
+    except Exception as e:
+        return _redir({"youtube": "error", "message": str(e)[:240]})
+    return _redir({"youtube": "connected"})
+
+
+@app.post("/api/creator-connections/youtube/disconnect", tags=["Publishing"])
+def api_youtube_disconnect(
+    x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
+):
+    """Revoke YouTube token (best-effort) and clear per-creator credentials."""
+    from creator_credentials import clear_youtube, get_youtube_secrets, public_connections
+    from youtube_oauth import revoke_token
+
+    oid = _request_owner_id(None, x_braindance_owner_id)
+    if not oid:
+        raise HTTPException(status_code=401, detail="Sign in to disconnect YouTube.")
+    secrets = get_youtube_secrets(oid)
+    if secrets and secrets.get("access_token"):
+        revoke_token(str(secrets["access_token"]))
+    clear_youtube(oid)
+    return {"success": True, **public_connections(oid)}
+
+
+@app.post("/api/creator-connections/youtube/publish", tags=["Publishing"])
+def api_youtube_publish(
+    payload: dict[str, Any] | None = Body(default=None),
+    x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
+):
+    """Upload a rendered clip MP4 to the signed-in creator's YouTube as a Short."""
+    from youtube_publish import publish_video_file
+
+    oid = _request_owner_id(None, x_braindance_owner_id)
+    if not oid:
+        raise HTTPException(status_code=401, detail="Sign in to publish to YouTube.")
+
+    body = payload or {}
+    clip_id = str(body.get("clip_id") or "").strip()
+    if not clip_id:
+        raise HTTPException(status_code=400, detail="clip_id is required")
+
+    variant = str(body.get("variant") or "").strip() or None
+    video_path = _clip_mp4_path(clip_id, variant=variant)
+    if not video_path:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Rendered video not found for clip {clip_id}",
+        )
+
+    title = str(body.get("caption") or body.get("title") or "").strip()
+    description = str(body.get("description") or body.get("caption") or title).strip()
+    privacy = str(body.get("privacy") or "public").strip() or "public"
+
+    try:
+        result = publish_video_file(
+            oid,
+            video_path,
+            title=title,
+            description=description,
+            privacy=privacy,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    return {
+        "success": True,
+        "clip_id": clip_id,
+        "variant": variant or "default",
+        **result,
+    }
+
+
 CHUNK_SIZE = 1024 * 1024  # 1MB chunk size for video streaming
 
 

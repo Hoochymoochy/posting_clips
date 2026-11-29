@@ -46,6 +46,15 @@ def _tiktok_app_ready() -> bool:
         return False
 
 
+def _youtube_app_ready() -> bool:
+    try:
+        from youtube_oauth import app_configured
+
+        return app_configured()
+    except Exception:
+        return False
+
+
 def _default_tiktok() -> dict[str, Any]:
     if _tiktok_app_ready():
         return {
@@ -63,6 +72,23 @@ def _default_tiktok() -> dict[str, Any]:
     }
 
 
+def _default_youtube() -> dict[str, Any]:
+    if _youtube_app_ready():
+        return {
+            "status": "available",
+            "reason": "Connect your YouTube channel to publish Shorts.",
+            "connected": False,
+        }
+    return {
+        "status": "unavailable",
+        "reason": (
+            "Add YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET, and YOUTUBE_REDIRECT_URI "
+            "(Google Cloud Web application OAuth client with YouTube Data API v3)."
+        ),
+        "connected": False,
+    }
+
+
 def _default(owner_id: str) -> dict[str, Any]:
     return {
         "owner_id": owner_id,
@@ -74,11 +100,7 @@ def _default(owner_id: str) -> dict[str, Any]:
                 "reason": "Official Instagram publishing integration coming soon.",
                 "connected": False,
             },
-            "youtube": {
-                "status": "unavailable",
-                "reason": "YouTube Data API publishing for creators coming soon.",
-                "connected": False,
-            },
+            "youtube": _default_youtube(),
         },
     }
 
@@ -98,9 +120,14 @@ def load_credentials(owner_id: str) -> dict[str, Any]:
                 **base["connections"][platform],
                 **conns[platform],
             }
-            # Re-evaluate TikTok availability when app credentials appear later
+            # Re-evaluate availability when app credentials appear later
             if platform == "tiktok" and not merged.get("connected"):
                 fresh = _default_tiktok()
+                merged["status"] = fresh["status"]
+                merged["reason"] = fresh["reason"]
+                merged["connected"] = False
+            if platform == "youtube" and not merged.get("connected"):
+                fresh = _default_youtube()
                 merged["status"] = fresh["status"]
                 merged["reason"] = fresh["reason"]
                 merged["connected"] = False
@@ -187,6 +214,76 @@ def get_tiktok_secrets(owner_id: str) -> dict[str, Any] | None:
     return row
 
 
+def save_youtube_tokens(
+    owner_id: str,
+    *,
+    access_token: str,
+    refresh_token: str,
+    token_uri: str | None = None,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    scopes: list[str] | str | None = None,
+    expires_at: str | None = None,
+    display_name: str | None = None,
+) -> dict[str, Any]:
+    scope_val: str | None
+    if isinstance(scopes, list):
+        scope_val = " ".join(scopes)
+    else:
+        scope_val = scopes
+    return upsert_platform(
+        owner_id,
+        "youtube",
+        {
+            "status": "connected",
+            "connected": True,
+            "reason": None,
+            "display_name": display_name,
+            "scope": scope_val,
+            "scopes": scopes if isinstance(scopes, list) else (
+                scope_val.split() if scope_val else None
+            ),
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "token_uri": token_uri or "https://oauth2.googleapis.com/token",
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "expires_at": expires_at,
+            "connected_at": _now(),
+        },
+    )
+
+
+def clear_youtube(owner_id: str) -> dict[str, Any]:
+    fresh = _default_youtube()
+    return upsert_platform(
+        owner_id,
+        "youtube",
+        {
+            **fresh,
+            "display_name": None,
+            "scope": None,
+            "scopes": None,
+            "access_token": None,
+            "refresh_token": None,
+            "token_uri": None,
+            "client_id": None,
+            "client_secret": None,
+            "expires_at": None,
+            "connected_at": None,
+        },
+    )
+
+
+def get_youtube_secrets(owner_id: str) -> dict[str, Any] | None:
+    """Internal: return stored YouTube tokens (never expose via public API)."""
+    data = load_credentials(owner_id)
+    row = (data.get("connections") or {}).get("youtube") or {}
+    if not row.get("connected") or not row.get("access_token"):
+        return None
+    return row
+
+
 def public_connections(owner_id: str | None) -> dict[str, Any]:
     """Safe status payload — never includes secrets."""
     if not owner_id:
@@ -195,6 +292,7 @@ def public_connections(owner_id: str | None) -> dict[str, Any]:
             "connections": _default("anonymous")["connections"],
             "note": "Sign in to manage per-creator publishing connections.",
             "tiktok_app_configured": _tiktok_app_ready(),
+            "youtube_app_configured": _youtube_app_ready(),
         }
     data = load_credentials(owner_id)
     safe: dict[str, Any] = {}
@@ -206,7 +304,7 @@ def public_connections(owner_id: str | None) -> dict[str, Any]:
             "connected": bool(row.get("connected")),
             "reason": row.get("reason"),
             "display_name": row.get("display_name"),
-            "scope": row.get("scope") if platform == "tiktok" else None,
+            "scope": row.get("scope") if platform in ("tiktok", "youtube") else None,
         }
     return {
         "authenticated": True,
@@ -214,4 +312,5 @@ def public_connections(owner_id: str | None) -> dict[str, Any]:
         "connections": safe,
         "updated_at": data.get("updated_at"),
         "tiktok_app_configured": _tiktok_app_ready(),
+        "youtube_app_configured": _youtube_app_ready(),
     }
