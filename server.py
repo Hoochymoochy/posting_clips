@@ -41,7 +41,7 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 
 from auth_guard import require_youtube_import_user
 
@@ -172,6 +172,167 @@ def api_creator_connections(
 
     oid = _request_owner_id(None, x_braindance_owner_id)
     return {"success": True, **public_connections(oid)}
+
+
+@app.post("/api/creator-connections/tiktok/connect", tags=["Publishing"])
+def api_tiktok_connect(
+    x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
+):
+    """Start TikTok Login Kit OAuth for Content Posting (returns authorize_url)."""
+    from creator_credentials import public_connections
+    from tiktok_oauth import app_configured, build_authorize_url
+
+    oid = _request_owner_id(None, x_braindance_owner_id)
+    if not oid:
+        raise HTTPException(status_code=401, detail="Sign in to connect TikTok.")
+    if not app_configured():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "TikTok developer app is not configured on the server. "
+                "Set TIKTOK_CLIENT_KEY, TIKTOK_CLIENT_SECRET, and TIKTOK_REDIRECT_URI."
+            ),
+        )
+    try:
+        url = build_authorize_url(oid)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    return {
+        "success": True,
+        "authorize_url": url,
+        "connections": public_connections(oid).get("connections"),
+    }
+
+
+@app.get("/api/creator-connections/tiktok/callback", tags=["Publishing"])
+def api_tiktok_callback(
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+    error_description: Optional[str] = None,
+):
+    """OAuth redirect URI — exchange code, store tokens, send creator back to Settings."""
+    from creator_credentials import save_tiktok_tokens
+    from tiktok_oauth import (
+        decode_state,
+        exchange_code,
+        fetch_display_name,
+        settings_redirect,
+        token_expiry_iso,
+    )
+
+    def _redir(query: dict[str, str]) -> RedirectResponse:
+        try:
+            return RedirectResponse(settings_redirect(query), status_code=302)
+        except Exception as redir_err:
+            raise HTTPException(
+                status_code=500,
+                detail=str(redir_err),
+            ) from redir_err
+
+    if error:
+        return _redir(
+            {
+                "tiktok": "error",
+                "message": error_description or error,
+            }
+        )
+    if not code or not state:
+        return _redir(
+            {"tiktok": "error", "message": "Missing authorization code or state"}
+        )
+    try:
+        owner_id = decode_state(state)
+        token = exchange_code(code)
+        access_token = str(token.get("access_token") or "")
+        refresh_token = str(token.get("refresh_token") or "")
+        open_id = str(token.get("open_id") or "")
+        if not access_token or not refresh_token or not open_id:
+            raise RuntimeError("TikTok token response missing required fields")
+        display_name = fetch_display_name(access_token)
+        save_tiktok_tokens(
+            owner_id,
+            access_token=access_token,
+            refresh_token=refresh_token,
+            open_id=open_id,
+            scope=str(token.get("scope") or "") or None,
+            expires_at=token_expiry_iso(token.get("expires_in")),
+            refresh_expires_at=token_expiry_iso(token.get("refresh_expires_in")),
+            display_name=display_name,
+        )
+    except Exception as e:
+        return _redir({"tiktok": "error", "message": str(e)[:240]})
+    return _redir({"tiktok": "connected"})
+
+
+@app.post("/api/creator-connections/tiktok/disconnect", tags=["Publishing"])
+def api_tiktok_disconnect(
+    x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
+):
+    """Revoke TikTok token (best-effort) and clear per-creator credentials."""
+    from creator_credentials import clear_tiktok, get_tiktok_secrets, public_connections
+    from tiktok_oauth import revoke_access_token
+
+    oid = _request_owner_id(None, x_braindance_owner_id)
+    if not oid:
+        raise HTTPException(status_code=401, detail="Sign in to disconnect TikTok.")
+    secrets = get_tiktok_secrets(oid)
+    if secrets and secrets.get("access_token"):
+        revoke_access_token(str(secrets["access_token"]))
+    clear_tiktok(oid)
+    return {"success": True, **public_connections(oid)}
+
+
+@app.post("/api/creator-connections/tiktok/publish", tags=["Publishing"])
+def api_tiktok_publish(
+    payload: dict[str, Any] | None = Body(default=None),
+    x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
+):
+    """
+    Direct-post a rendered clip MP4 to the signed-in creator's TikTok via
+    Content Posting API (video.publish).
+    """
+    from tiktok_publish import publish_video_file
+
+    oid = _request_owner_id(None, x_braindance_owner_id)
+    if not oid:
+        raise HTTPException(status_code=401, detail="Sign in to publish to TikTok.")
+
+    body = payload or {}
+    clip_id = str(body.get("clip_id") or "").strip()
+    if not clip_id:
+        raise HTTPException(status_code=400, detail="clip_id is required")
+
+    variant = str(body.get("variant") or "").strip() or None
+    video_path = _clip_mp4_path(clip_id, variant=variant)
+    if not video_path:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Rendered video not found for clip {clip_id}",
+        )
+
+    title = str(body.get("caption") or body.get("title") or "").strip()
+    privacy = str(body.get("privacy") or "private").strip() or "private"
+
+    try:
+        result = publish_video_file(
+            oid,
+            video_path,
+            title=title,
+            privacy=privacy,
+            disable_comment=bool(body.get("disable_comment", False)),
+            disable_duet=bool(body.get("disable_duet", False)),
+            disable_stitch=bool(body.get("disable_stitch", False)),
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    return {
+        "success": True,
+        "clip_id": clip_id,
+        "variant": variant or "default",
+        **result,
+    }
 
 
 CHUNK_SIZE = 1024 * 1024  # 1MB chunk size for video streaming
@@ -1111,6 +1272,77 @@ def review_decline(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/api/review/{candidate_id}/caption", tags=["Review"])
+def review_set_caption(
+    candidate_id: str,
+    payload: dict[str, Any] | None = Body(default=None),
+    _user: dict[str, Any] = Depends(require_youtube_import_user),
+):
+    """Manually edit a candidate caption, or AI-rewrite when rewrite=true."""
+    from db import get_supabase, is_configured
+    from discovery.candidates import public_candidate
+    from discovery.review import decline_candidate, set_candidate_caption
+
+    if not is_configured():
+        raise HTTPException(status_code=503, detail="Supabase is not configured.")
+
+    body = payload or {}
+    rewrite = bool(body.get("rewrite"))
+    try:
+        if rewrite:
+            updated = decline_candidate(get_supabase(), candidate_id, "caption_bad")
+            return {
+                "success": True,
+                "candidate": public_candidate(updated, api_base=_api_public_base()),
+                "regenerated": True,
+                "message": "Caption rewritten via Ollama.",
+            }
+        caption = str(body.get("caption") or "")
+        updated = set_candidate_caption(get_supabase(), candidate_id, caption)
+        return {
+            "success": True,
+            "candidate": public_candidate(updated, api_base=_api_public_base()),
+            "regenerated": False,
+            "message": "Caption updated.",
+        }
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/review/{candidate_id}/library", tags=["Review"])
+def review_remove_library(
+    candidate_id: str,
+    _user: dict[str, Any] = Depends(require_youtube_import_user),
+):
+    """Remove a finished Library export (clip files + candidate)."""
+    from db import get_supabase, is_configured
+    from discovery.candidates import public_candidate
+    from discovery.review import remove_library_candidate
+
+    if not is_configured():
+        raise HTTPException(status_code=503, detail="Supabase is not configured.")
+
+    try:
+        result = remove_library_candidate(get_supabase(), candidate_id)
+        return {
+            "success": True,
+            "candidate": public_candidate(result["candidate"], api_base=_api_public_base()),
+            "clip_id": result.get("clip_id"),
+            "remote_cleanup": result.get("remote_cleanup"),
+            "message": "Removed from library",
+        }
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/studio/comments", tags=["Studio"])
 def studio_scan_comments(
     payload: dict[str, Any] | None = Body(default=None),
@@ -1715,6 +1947,64 @@ async def convert_media_to_mp3(
             "Cache-Control": "no-store",
         },
     )
+
+
+@app.get("/api/youtube-download-auth", tags=["YouTube Download"])
+def youtube_download_auth_status(
+    probe: bool = False,
+    _user: dict[str, Any] = Depends(require_youtube_import_user),
+):
+    """
+    Discover download cookies status (yt-dlp bot / sign-in wall).
+    Pass probe=true to run a live format check against YouTube.
+    """
+    from youtube_download_auth import get_status
+
+    return get_status(probe=bool(probe))
+
+
+@app.post("/api/youtube-download-auth/cookies", tags=["YouTube Download"])
+async def youtube_download_auth_save_cookies(
+    cookies: str | None = Form(default=None),
+    file: UploadFile | None = File(default=None),
+    _user: dict[str, Any] = Depends(require_youtube_import_user),
+):
+    """Replace youtube_cookies.txt from pasted Netscape text or an uploaded file."""
+    from youtube_download_auth import get_status, save_cookies
+
+    text = (cookies or "").strip()
+    if file is not None:
+        raw = await file.read()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Cookie file must be UTF-8 text (Netscape cookies.txt).",
+            ) from exc
+    if not text:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide cookies form field or upload a cookies.txt file.",
+        )
+    try:
+        meta = save_cookies(text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # Auto-probe after save so Discover UI can refresh immediately.
+    status = get_status(probe=True)
+    status["cookies"] = meta.get("cookies") or status.get("cookies")
+    return status
+
+
+@app.post("/api/youtube-download-auth/test", tags=["YouTube Download"])
+def youtube_download_auth_test(
+    _user: dict[str, Any] = Depends(require_youtube_import_user),
+):
+    """Live yt-dlp probe — detects sign-in / bot confirmation failures."""
+    from youtube_download_auth import get_status
+
+    return get_status(probe=True)
 
 
 @app.get("/api/connections", tags=["Connections"])

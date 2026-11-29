@@ -30,11 +30,80 @@ Example (Bash on macOS / Linux):
 import argparse
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import urllib.parse
+
+
+def wrap_overlay_title(
+    title: str,
+    font_size: int,
+    *,
+    canvas_width: int = 1080,
+    max_width_ratio: float = 0.90,
+) -> tuple[str, int]:
+    """
+    Word-wrap a burned-in hook for ffmpeg drawtext (no native wrap).
+
+    Matches the editor preview's break-words behavior so long hooks don't
+    become one oversized clipped line. May shrink font_size slightly so the
+    block stays within ~3 lines and the frame.
+    """
+    text = re.sub(r"\s+", " ", (title or "").strip())
+    if not text:
+        return "", max(18, int(font_size))
+
+    max_width = max(120.0, float(canvas_width) * max_width_ratio)
+    fs = max(18, int(font_size))
+
+    def char_width(size: int) -> float:
+        # Impact-ish uppercase average advance (includes a little tracking).
+        return max(7.0, float(size) * 0.58)
+
+    def fits(line: str, size: int) -> bool:
+        return len(line) * char_width(size) <= max_width
+
+    def wrap(size: int) -> list[str]:
+        words = text.split(" ")
+        lines: list[str] = []
+        cur = ""
+        for word in words:
+            trial = f"{cur} {word}".strip() if cur else word
+            if fits(trial, size):
+                cur = trial
+                continue
+            if cur:
+                lines.append(cur)
+            if fits(word, size):
+                cur = word
+                continue
+            # Hard-break a single oversized token.
+            chunk = ""
+            for ch in word:
+                nxt = chunk + ch
+                if chunk and not fits(nxt, size):
+                    lines.append(chunk)
+                    chunk = ch
+                else:
+                    chunk = nxt
+            cur = chunk
+        if cur:
+            lines.append(cur)
+        return lines or [text]
+
+    for _ in range(14):
+        lines = wrap(fs)
+        if len(lines) <= 3 and all(fits(line, fs) for line in lines):
+            return "\n".join(lines), fs
+        next_fs = max(18, int(fs * 0.9))
+        if next_fs == fs:
+            break
+        fs = next_fs
+
+    return "\n".join(wrap(fs)), fs
 
 
 def ensure_environment():
@@ -347,7 +416,20 @@ def detect_best_encoder(force_cpu: bool = False, *, preview: bool = False) -> tu
 
 
 def _ytdlp_bin() -> list[str]:
-    """Prefer `python -m yt_dlp` (same interpreter as this process) over PATH exe."""
+    """
+    Prefer a standalone yt-dlp binary (newer YouTube fixes often need Py>=3.11),
+    then fall back to `python -m yt_dlp`.
+    """
+    home_bin = os.path.join(os.path.expanduser("~"), "bin", "yt-dlp")
+    candidates = [
+        (os.environ.get("YT_DLP_BIN") or "").strip(),
+        home_bin,
+        "/usr/local/bin/yt-dlp",
+        shutil.which("yt-dlp") or "",
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return [cand]
     return [sys.executable, "-m", "yt_dlp"]
 
 
@@ -388,7 +470,14 @@ def download_clip(url: str, start: str, end: str, workdir: str, max_res: str = "
     section = f"*{start}-{end}"
     log_path = os.path.join(workdir, "ytdlp.log")
 
-    base_cmd = [*_ytdlp_bin(), "--no-playlist", "--newline", "--no-color"]
+    base_cmd = [
+        *_ytdlp_bin(),
+        "--no-playlist",
+        "--newline",
+        "--no-color",
+        "--js-runtimes",
+        "deno",
+    ]
 
     # YouTube blocks datacenter IPs ("Sign in to confirm you're not a bot").
     cookies_file = os.environ.get("YT_COOKIES_FILE", "").strip()
@@ -661,13 +750,23 @@ def build_short(
     print(f"Using video encoder: {encoder_name}")
     print(f"Layout mode: {mode} | Text style: {text_style} | Font size: {font_size} | Y-pos: {title_y} | Color: {color_style}")
 
-    # Prepare title text if provided
+    # Prepare title text if provided — wrap to canvas width so long hooks don't clip.
     title_drawtext = ""
+    burn_font_size = int(font_size)
+    title_file_escaped = ""
     if title.strip():
+        out_w_for_wrap = 720 if preview and mode not in ("landscape", "original", "blur") else 1080
+        wrapped_title, burn_font_size = wrap_overlay_title(
+            title,
+            burn_font_size,
+            canvas_width=out_w_for_wrap,
+        )
         title_file = os.path.join(workdir, "title.txt")
         with open(title_file, "w", encoding="utf-8") as f:
-            f.write(title)
+            f.write(wrapped_title)
         title_file_escaped = escape_ffmpeg_path(title_file)
+        if burn_font_size != int(font_size):
+            print(f"Hook font shrunk {font_size} → {burn_font_size} to fit frame")
 
     color_vf = get_color_filter(color_style)
 
@@ -675,7 +774,15 @@ def build_short(
         # Full-screen widescreen / 16:9 (original aspect ratio, no vertical cropping)
         vf_parts = []
         if title.strip():
-            vf_parts.append(get_text_filter(font_escaped, title_file_escaped, text_style=text_style, font_size=font_size, y_pos="h*0.12"))
+            vf_parts.append(
+                get_text_filter(
+                    font_escaped,
+                    title_file_escaped,
+                    text_style=text_style,
+                    font_size=burn_font_size,
+                    y_pos="h*0.12",
+                )
+            )
         if color_vf:
             vf_parts.append(color_vf.lstrip(","))
         vf_str = ",".join(vf_parts) if vf_parts else "null"
@@ -689,7 +796,11 @@ def build_short(
         ]
     elif mode == "blur":
         # Blurred background fill: smooth edge-to-edge blur top and bottom with centered video
-        td_str = f",{get_text_filter(font_escaped, title_file_escaped, text_style=text_style, font_size=font_size, y_pos=title_y)}" if title.strip() else ""
+        td_str = (
+            f",{get_text_filter(font_escaped, title_file_escaped, text_style=text_style, font_size=burn_font_size, y_pos=title_y)}"
+            if title.strip()
+            else ""
+        )
         filter_complex = (
             "[0:v]scale=270:480:force_original_aspect_ratio=increase,"
             "crop=270:480,boxblur=5:2,scale=1080:1920[bg];"
@@ -709,7 +820,11 @@ def build_short(
         # Default: Full-screen vertical 9:16 (zoom/crop to fill entire canvas, no bars)
         # Preview uses 720x1280 for faster discovery review encodes.
         out_w, out_h = (720, 1280) if preview else (1080, 1920)
-        td_str = f",{get_text_filter(font_escaped, title_file_escaped, text_style=text_style, font_size=font_size, y_pos=title_y)}" if title.strip() else ""
+        td_str = (
+            f",{get_text_filter(font_escaped, title_file_escaped, text_style=text_style, font_size=burn_font_size, y_pos=title_y)}"
+            if title.strip()
+            else ""
+        )
         vf = (
             f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
             f"crop={out_w}:{out_h}{color_vf}{td_str}"

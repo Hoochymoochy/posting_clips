@@ -114,6 +114,75 @@ def decline_candidate(supabase, candidate_id: str, reason: str) -> dict[str, Any
     )
 
 
+def set_candidate_caption(supabase, candidate_id: str, caption: str) -> dict[str, Any]:
+    """Manually set the review caption; stay awaiting_review."""
+    from discovery.candidates import get_candidate, update_candidate
+
+    candidate = get_candidate(supabase, candidate_id)
+    if not candidate:
+        raise LookupError(f"Candidate {candidate_id} not found")
+    if candidate.get("status") != "awaiting_review":
+        raise ValueError(f"Candidate is not awaiting review (status={candidate.get('status')})")
+
+    cleaned = (caption or "").strip()
+    if not cleaned:
+        raise ValueError("Caption cannot be empty")
+
+    return update_candidate(
+        supabase,
+        candidate_id,
+        status="awaiting_review",
+        caption=cleaned,
+        decline_reason=None,
+        error_message=None,
+    )
+
+
+def remove_library_candidate(supabase, candidate_id: str) -> dict[str, Any]:
+    """
+    Remove a finished Library export: delete clip files + clips row, mark candidate rejected.
+    """
+    from discovery.candidates import get_candidate, update_candidate
+    from worker import delete_clip_files
+
+    candidate = get_candidate(supabase, candidate_id)
+    if not candidate:
+        raise LookupError(f"Candidate {candidate_id} not found")
+
+    status = str(candidate.get("status") or "").strip().lower()
+    if status not in ("queued", "failed", "approved", "rendering"):
+        raise ValueError(
+            f"Candidate is not a library export (status={candidate.get('status')})"
+        )
+
+    clip_id = str(candidate.get("clip_id") or "").strip() or None
+    remote_cleanup: dict[str, Any] | None = None
+    if clip_id:
+        try:
+            remote_cleanup = delete_clip_files(clip_id)
+        except Exception as exc:
+            remote_cleanup = {"success": False, "error": str(exc)[:500]}
+        try:
+            supabase.table("clips").delete().eq("id", clip_id).execute()
+        except Exception:
+            pass
+
+    updated = update_candidate(
+        supabase,
+        candidate_id,
+        status="rejected_clip",
+        decline_reason="removed_from_library",
+        clip_id=None,
+        scheduled_at=None,
+        error_message=None,
+    )
+    return {
+        "candidate": updated,
+        "clip_id": clip_id,
+        "remote_cleanup": remote_cleanup,
+    }
+
+
 def full_render_and_queue(supabase, candidate_id: str) -> dict[str, Any]:
     """
     Full GPU/CPU template render + register_clip into local clips/{id}/.

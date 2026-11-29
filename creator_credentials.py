@@ -37,16 +37,38 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _tiktok_app_ready() -> bool:
+    try:
+        from tiktok_oauth import app_configured
+
+        return app_configured()
+    except Exception:
+        return False
+
+
+def _default_tiktok() -> dict[str, Any]:
+    if _tiktok_app_ready():
+        return {
+            "status": "available",
+            "reason": "Connect your TikTok account to enable Content Posting.",
+            "connected": False,
+        }
+    return {
+        "status": "unavailable",
+        "reason": (
+            "Add TIKTOK_CLIENT_KEY, TIKTOK_CLIENT_SECRET, and TIKTOK_REDIRECT_URI "
+            "after creating a TikTok developer app with Content Posting API + Login Kit."
+        ),
+        "connected": False,
+    }
+
+
 def _default(owner_id: str) -> dict[str, Any]:
     return {
         "owner_id": owner_id,
         "updated_at": _now(),
         "connections": {
-            "tiktok": {
-                "status": "unavailable",
-                "reason": "TikTok Content Posting API access not yet approved for this app.",
-                "connected": False,
-            },
+            "tiktok": _default_tiktok(),
             "instagram": {
                 "status": "unavailable",
                 "reason": "Official Instagram publishing integration coming soon.",
@@ -72,12 +94,97 @@ def load_credentials(owner_id: str) -> dict[str, Any]:
     conns = data.get("connections") if isinstance(data.get("connections"), dict) else {}
     for platform in PLATFORMS:
         if platform in conns and isinstance(conns[platform], dict):
-            base["connections"][platform] = {
+            merged = {
                 **base["connections"][platform],
                 **conns[platform],
             }
+            # Re-evaluate TikTok availability when app credentials appear later
+            if platform == "tiktok" and not merged.get("connected"):
+                fresh = _default_tiktok()
+                merged["status"] = fresh["status"]
+                merged["reason"] = fresh["reason"]
+                merged["connected"] = False
+            base["connections"][platform] = merged
     base["updated_at"] = data.get("updated_at") or base["updated_at"]
     return base
+
+
+def save_credentials(owner_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    path = _path(owner_id)
+    payload = dict(data)
+    payload["owner_id"] = owner_id
+    payload["updated_at"] = _now()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
+
+
+def upsert_platform(owner_id: str, platform: str, patch: dict[str, Any]) -> dict[str, Any]:
+    if platform not in PLATFORMS:
+        raise ValueError(f"Unsupported platform: {platform}")
+    data = load_credentials(owner_id)
+    row = dict(data["connections"].get(platform) or {})
+    row.update(patch)
+    data["connections"][platform] = row
+    return save_credentials(owner_id, data)
+
+
+def save_tiktok_tokens(
+    owner_id: str,
+    *,
+    access_token: str,
+    refresh_token: str,
+    open_id: str,
+    scope: str | None = None,
+    expires_at: str | None = None,
+    refresh_expires_at: str | None = None,
+    display_name: str | None = None,
+) -> dict[str, Any]:
+    return upsert_platform(
+        owner_id,
+        "tiktok",
+        {
+            "status": "connected",
+            "connected": True,
+            "reason": None,
+            "display_name": display_name,
+            "open_id": open_id,
+            "scope": scope,
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expires_at": expires_at,
+            "refresh_expires_at": refresh_expires_at,
+            "connected_at": _now(),
+        },
+    )
+
+
+def clear_tiktok(owner_id: str) -> dict[str, Any]:
+    fresh = _default_tiktok()
+    return upsert_platform(
+        owner_id,
+        "tiktok",
+        {
+            **fresh,
+            "display_name": None,
+            "open_id": None,
+            "scope": None,
+            "access_token": None,
+            "refresh_token": None,
+            "expires_at": None,
+            "refresh_expires_at": None,
+            "connected_at": None,
+        },
+    )
+
+
+def get_tiktok_secrets(owner_id: str) -> dict[str, Any] | None:
+    """Internal: return stored TikTok tokens (never expose via public API)."""
+    data = load_credentials(owner_id)
+    row = (data.get("connections") or {}).get("tiktok") or {}
+    if not row.get("connected") or not row.get("access_token"):
+        return None
+    return row
 
 
 def public_connections(owner_id: str | None) -> dict[str, Any]:
@@ -87,6 +194,7 @@ def public_connections(owner_id: str | None) -> dict[str, Any]:
             "authenticated": False,
             "connections": _default("anonymous")["connections"],
             "note": "Sign in to manage per-creator publishing connections.",
+            "tiktok_app_configured": _tiktok_app_ready(),
         }
     data = load_credentials(owner_id)
     safe: dict[str, Any] = {}
@@ -98,10 +206,12 @@ def public_connections(owner_id: str | None) -> dict[str, Any]:
             "connected": bool(row.get("connected")),
             "reason": row.get("reason"),
             "display_name": row.get("display_name"),
+            "scope": row.get("scope") if platform == "tiktok" else None,
         }
     return {
         "authenticated": True,
         "owner_id": owner_id,
         "connections": safe,
         "updated_at": data.get("updated_at"),
+        "tiktok_app_configured": _tiktok_app_ready(),
     }

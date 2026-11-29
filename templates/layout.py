@@ -6,8 +6,9 @@ import re
 from typing import Any
 
 
-# Editor preview canvas is ~320px wide; ffmpeg body is 1080px.
-_EDITOR_PREVIEW_WIDTH = 320.0
+# Editor phone frame is ~aspect 9/16 at h≈min(72vh,780) → ~360–440px wide.
+# Use 400 as the design width so burned-in font size matches what you see in the template.
+_EDITOR_PREVIEW_WIDTH = 400.0
 _BODY_WIDTH = 1080.0
 
 
@@ -70,7 +71,8 @@ def hook_style_from_timeline(timeline: dict[str, Any] | None) -> dict[str, Any]:
     """
     Map editor hook typography onto render_full / main.py style kwargs.
 
-    Editor fontSize is preview-px (~320 wide); scale to 1080p body.
+    Editor fontSize is preview-px on the phone frame; scale to 1080p body.
+    Vertical position matches CSS -translate-y-1/2 (center of text block).
     """
     tl = timeline if isinstance(timeline, dict) else {}
     out: dict[str, Any] = {}
@@ -93,7 +95,9 @@ def hook_style_from_timeline(timeline: dict[str, Any] | None) -> dict[str, Any]:
     try:
         text_y = float(tl.get("hookTextY"))
         if 0 < text_y <= 100:
-            out["title_y"] = f"h*{text_y / 100.0:.4f}".rstrip("0").rstrip(".")
+            # Center the drawtext block on the % mark (editor uses -translate-y-1/2).
+            pct = f"{text_y / 100.0:.4f}".rstrip("0").rstrip(".")
+            out["title_y"] = f"h*{pct}-text_h/2"
     except (TypeError, ValueError):
         pass
 

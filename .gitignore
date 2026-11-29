@@ -7,6 +7,7 @@ token.json
 instagram_session.json
 instagram_browser/
 tiktok_session/
+creator_credentials/
 __pycache__/
 *.pyc
 *.log
