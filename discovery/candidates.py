@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import random
+import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -24,7 +25,7 @@ DISCOVERY_CANDIDATE_STATUSES = (
 )
 
 # Untouched Discover suggestions older than this are auto-declined as expired.
-DEFAULT_REVIEW_MAX_AGE_DAYS = 2
+DEFAULT_REVIEW_MAX_AGE_DAYS = 3
 
 # Random gap from the last post/schedule (minute precision) to avoid exact cadence.
 MIN_POST_BUFFER_HOURS = float(os.environ.get("POST_BUFFER_MIN_HOURS", "3") or "3")
@@ -85,6 +86,19 @@ def discovery_preview_path(candidate_id: str) -> Path:
     folder = get_clips_dir() / "discovery" / str(candidate_id)
     folder.mkdir(parents=True, exist_ok=True)
     return folder / "preview.mp4"
+
+
+def discovery_preview_dir(candidate_id: str) -> Path:
+    return get_clips_dir() / "discovery" / str(candidate_id)
+
+
+def delete_discovery_preview(candidate_id: str) -> bool:
+    """Remove local preview media for a discovery candidate (best-effort)."""
+    folder = discovery_preview_dir(candidate_id)
+    if not folder.is_dir():
+        return False
+    shutil.rmtree(folder, ignore_errors=True)
+    return not folder.exists()
 
 
 def insert_candidate(
@@ -155,13 +169,14 @@ def expire_stale_awaiting_review(
     now: datetime | None = None,
 ) -> dict[str, int]:
     """
-    Auto-decline awaiting_review candidates older than DISCOVERY_REVIEW_MAX_AGE_DAYS.
+    Auto-decline awaiting_review candidates older than DISCOVERY_REVIEW_MAX_AGE_DAYS
+    and delete their local preview folders.
 
     Keeps the Discover deck focused on fresh suggestions you still might look at.
     """
     days = get_review_max_age_days() if max_age_days is None else max(0.0, float(max_age_days))
     if days <= 0:
-        return {"checked": 0, "expired": 0}
+        return {"checked": 0, "expired": 0, "previews_deleted": 0}
 
     anchor = now or datetime.now(timezone.utc)
     if anchor.tzinfo is None:
@@ -179,21 +194,82 @@ def expire_stale_awaiting_review(
     )
     rows = list(result.data or [])
     expired = 0
+    previews_deleted = 0
     for row in rows:
+        cid = str(row.get("id") or "")
         try:
             update_candidate(
                 supabase,
-                row["id"],
+                cid,
                 status="rejected_clip",
                 decline_reason="expired",
             )
             expired += 1
+            if cid and delete_discovery_preview(cid):
+                previews_deleted += 1
         except Exception as exc:
             print(f"  [WARN] failed to expire candidate {row.get('id')}: {exc}")
 
-    if expired:
-        print(f"  [discovery] expired {expired} stale awaiting_review candidate(s) (>{days}d)")
-    return {"checked": len(rows), "expired": expired}
+    media = purge_old_discovery_previews(supabase, max_age_days=days, now=anchor)
+    previews_deleted += int(media.get("deleted") or 0)
+
+    if expired or previews_deleted:
+        print(
+            f"  [discovery] expired {expired} stale awaiting_review "
+            f"(>{days}d); removed {previews_deleted} preview folder(s)"
+        )
+    return {
+        "checked": len(rows),
+        "expired": expired,
+        "previews_deleted": previews_deleted,
+    }
+
+
+def purge_old_discovery_previews(
+    supabase,
+    *,
+    max_age_days: float | None = None,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """
+    Delete local preview media for declined/failed/previewing rows older than
+    the retention window. Leaves active review + in-flight renders alone.
+    """
+    days = get_review_max_age_days() if max_age_days is None else max(0.0, float(max_age_days))
+    if days <= 0:
+        return {"checked": 0, "deleted": 0}
+
+    anchor = now or datetime.now(timezone.utc)
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=timezone.utc)
+    else:
+        anchor = anchor.astimezone(timezone.utc)
+    cutoff = anchor - timedelta(days=days)
+
+    result = (
+        supabase.table("discovery_candidates")
+        .select("id, status, created_at")
+        .in_(
+            "status",
+            [
+                "rejected_clip",
+                "rejected_caption",
+                "failed",
+                "previewing",
+                "needs_caption",
+            ],
+        )
+        .lt("created_at", cutoff.isoformat())
+        .limit(500)
+        .execute()
+    )
+    rows = list(result.data or [])
+    deleted = 0
+    for row in rows:
+        cid = str(row.get("id") or "")
+        if cid and delete_discovery_preview(cid):
+            deleted += 1
+    return {"checked": len(rows), "deleted": deleted}
 
 
 def get_candidate(supabase, candidate_id: str) -> dict[str, Any] | None:

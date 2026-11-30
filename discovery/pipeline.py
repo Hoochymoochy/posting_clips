@@ -233,7 +233,7 @@ def process_approvals() -> int:
 def process_once() -> dict[str, Any]:
     from discovery.candidates import expire_stale_awaiting_review
     from discovery.limiter import claim_next_pending_run
-    from discovery.queue import cancel_stale_pending_runs
+    from discovery.queue import update_queue
     from db import get_supabase, is_configured
 
     if not is_configured():
@@ -242,9 +242,18 @@ def process_once() -> dict[str, Any]:
     sb = get_supabase()
     try:
         expire_stale_awaiting_review(sb)
-        cancel_stale_pending_runs(sb)
     except Exception as exc:
         print(f"  [WARN] freshness cleanup failed: {exc}")
+
+    # Pull new Braindance sets + cancel stale pending runs each cycle so
+    # Discover stays fresh without relying only on an external cron.
+    try:
+        qstats = update_queue(sb)
+        inserted = int(qstats.get("inserted") or 0)
+        if inserted:
+            print(f"  [discovery] enqueued {inserted} new set(s)")
+    except Exception as exc:
+        print(f"  [WARN] discovery queue refresh failed: {exc}")
 
     try:
         n = process_approvals()
