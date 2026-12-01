@@ -16,7 +16,7 @@ from typing import Any
 
 _SAFE = re.compile(r"^[A-Za-z0-9_-]+$")
 
-PLATFORMS = ("tiktok", "instagram", "youtube")
+PLATFORMS = ("tiktok", "youtube")
 
 
 def get_credentials_dir() -> Path:
@@ -95,11 +95,6 @@ def _default(owner_id: str) -> dict[str, Any]:
         "updated_at": _now(),
         "connections": {
             "tiktok": _default_tiktok(),
-            "instagram": {
-                "status": "unavailable",
-                "reason": "Official Instagram publishing integration coming soon.",
-                "connected": False,
-            },
             "youtube": _default_youtube(),
         },
     }
