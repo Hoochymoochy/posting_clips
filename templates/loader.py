@@ -405,21 +405,20 @@ def create_template(
 def filter_templates_for_owner(
     items: list[dict[str, Any]], owner_id: str | None
 ) -> list[dict[str, Any]]:
+    """Strict per-creator isolation — unowned / other owners are never listed."""
     if not owner_id:
-        return items
+        return []
     oid = str(owner_id).strip()
-    return [
-        row
-        for row in items
-        if not row.get("owner_id") or str(row.get("owner_id")) == oid
-    ]
+    return [row for row in items if str(row.get("owner_id") or "").strip() == oid]
 
 
 def assert_template_access(template: dict[str, Any], owner_id: str | None) -> None:
     if not owner_id:
-        return
+        raise PermissionError("Sign in to access templates")
     existing = str(template.get("owner_id") or "").strip()
-    if existing and existing != str(owner_id).strip():
+    if not existing:
+        raise PermissionError("Template has no owner")
+    if existing != str(owner_id).strip():
         raise PermissionError("Template belongs to another creator")
 
 

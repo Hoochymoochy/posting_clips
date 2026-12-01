@@ -217,26 +217,21 @@ def list_projects() -> list[dict[str, Any]]:
 def filter_projects_for_owner(
     items: list[dict[str, Any]], owner_id: str | None
 ) -> list[dict[str, Any]]:
-    """
-    When owner_id is set, return that creator's projects plus legacy unowned rows
-    (single-tenant back-compat). When owner_id is None, return everything.
-    """
+    """Strict per-creator isolation — unowned / other owners are never listed."""
     if not owner_id:
-        return items
+        return []
     oid = str(owner_id).strip()
-    return [
-        row
-        for row in items
-        if not row.get("owner_id") or str(row.get("owner_id")) == oid
-    ]
+    return [row for row in items if str(row.get("owner_id") or "").strip() == oid]
 
 
 def assert_project_access(project: dict[str, Any], owner_id: str | None) -> None:
     """Raise PermissionError if a signed-in owner cannot access this project."""
     if not owner_id:
-        return
+        raise PermissionError("Sign in to access projects")
     existing = str(project.get("owner_id") or "").strip()
-    if existing and existing != str(owner_id).strip():
+    if not existing:
+        raise PermissionError("Project has no owner")
+    if existing != str(owner_id).strip():
         raise PermissionError("Project belongs to another creator")
 
 
